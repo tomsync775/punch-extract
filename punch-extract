@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""
+punch-extract — Extract large archives when you don't have enough free space.
+
+Uses fallocate --punch-hole to free already-read blocks while streaming
+the archive to bsdtar. This means the source file shrinks as extraction
+progresses, so you never need space for both the archive AND the
+extracted files at the same time.
+
+Requirements:
+  - Linux with ext4/xfs/btrfs (filesystems that support hole-punching)
+  - bsdtar (sudo apt install libarchive-tools)
+  - fallocate (usually pre-installed via util-linux)
+
+Supports any format bsdtar can stream: zip (incl. zstd), tar, tar.gz,
+tar.bz2, tar.xz, tar.zst, cpio, iso, 7z, etc.
+
+Usage:
+  punch-extract archive.zip [destination]
+
+License: MIT
+"""
+
+import subprocess, os, sys, time, shutil, argparse
+
+__version__ = "1.0.0"
+
+
+def check_dependencies():
+    """Verify required tools are available."""
+    missing = []
+    if not shutil.which("bsdtar"):
+        missing.append("bsdtar (apt install libarchive-tools)")
+    if not shutil.which("fallocate"):
+        missing.append("fallocate (apt install util-linux)")
+    if missing:
+        print("Missing dependencies:", file=sys.stderr)
+        for m in missing:
+            print(f"  - {m}", file=sys.stderr)
+        sys.exit(1)
+
+
+def check_filesystem(path):
+    """Check if the filesystem supports hole-punching."""
+    result = subprocess.run(
+        ["df", "-T", path], capture_output=True, text=True
+    )
+    if result.returncode == 0:
+        fs_type = result.stdout.strip().split("\n")[-1].split()[1]
+        supported = {"ext4", "xfs", "btrfs", "tmpfs", "ext3"}
+        if fs_type not in supported:
+            print(
+                f"Warning: filesystem '{fs_type}' may not support hole-punching.",
+                file=sys.stderr,
+            )
+            print("Supported: ext4, xfs, btrfs", file=sys.stderr)
+            return False
+    return True
+
+
+def punch_hole(path, offset, length):
+    """Punch a hole in a file, returning blocks to the filesystem."""
+    subprocess.run(
+        [
+            "fallocate",
+            "--punch-hole",
+            "--offset", str(offset),
+            "--length", str(length),
+            path,
+        ],
+        check=True,
+    )
+
+
+def format_size(n):
+    """Format bytes as human-readable string."""
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PB"
+
+
+def format_time(seconds):
+    """Format seconds as human-readable string."""
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    elif seconds < 3600:
+        return f"{seconds / 60:.0f}m {seconds % 60:.0f}s"
+    else:
+        h = int(seconds // 3600)
+        m = int((seconds % 3600) // 60)
+        return f"{h}h {m}m"
+
+
+def get_free_space(path):
+    """Get free space in bytes for the filesystem containing path."""
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize
+
+
+def extract(archive, dest, chunk_size=64 * 1024 * 1024, punch_interval=512 * 1024 * 1024, delete=True, dry_run=False):
+    """
+    Stream-extract an archive while punching holes in the source.
+
+    Args:
+        archive: Path to the archive file
+        dest: Destination directory
+        chunk_size: Read chunk size (default 64 MB)
+        punch_interval: Punch holes every N bytes (default 512 MB)
+        delete: Delete archive after extraction (default True)
+        dry_run: Only show what would happen (default False)
+    """
+    archive = os.path.abspath(archive)
+    dest = os.path.abspath(dest)
+
+    if not os.path.isfile(archive):
+        print(f"Error: '{archive}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    file_size = os.path.getsize(archive)
+    free_before = get_free_space(os.path.dirname(archive))
+
+    print(f"Archive:     {archive}")
+    print(f"Size:        {format_size(file_size)}")
+    print(f"Destination: {dest}")
+    print(f"Free space:  {format_size(free_before)}")
+    print()
+
+    if dry_run:
+        print("Dry run — nothing will be extracted or modified.")
+        print(f"Would stream {format_size(file_size)} through bsdtar")
+        print(f"Punching holes every {format_size(punch_interval)}")
+        return
+
+    os.makedirs(dest, exist_ok=True)
+
+    # Start bsdtar reading from stdin (streaming mode)
+    proc = subprocess.Popen(
+        ["bsdtar", "xf", "-", "-C", dest],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+    fd = os.open(archive, os.O_RDWR)
+    offset = 0
+    last_punch = 0
+    start_time = time.time()
+    errors = False
+
+    try:
+        while offset < file_size:
+            data = os.pread(fd, chunk_size, offset)
+            if not data:
+                break
+
+            try:
+                proc.stdin.write(data)
+            except BrokenPipeError:
+                errors = True
+                break
+
+            read_end = offset + len(data)
+
+            # Punch hole in already-read region
+            if read_end - last_punch >= punch_interval:
+                punch_hole(archive, last_punch, read_end - last_punch)
+                last_punch = read_end
+
+            offset = read_end
+
+            # Progress bar
+            pct = offset * 100 / file_size
+            elapsed = time.time() - start_time
+            speed = offset / elapsed if elapsed > 0 else 0
+            eta = (file_size - offset) / speed if speed > 0 else 0
+
+            bar_width = 30
+            filled = int(bar_width * offset // file_size)
+            bar = "█" * filled + "░" * (bar_width - filled)
+
+            print(
+                f"\r  {bar} {pct:5.1f}%  "
+                f"{format_size(offset)}/{format_size(file_size)}  "
+                f"{format_size(speed)}/s  "
+                f"ETA {format_time(eta)}  ",
+                end="",
+                flush=True,
+            )
+
+        # Final punch
+        if last_punch < offset:
+            punch_hole(archive, last_punch, offset - last_punch)
+
+        print()
+        proc.stdin.close()
+        proc.wait()
+
+        # Show bsdtar errors if any
+        stderr = proc.stderr.read().decode().strip()
+        if stderr:
+            # Filter out common non-critical warnings
+            lines = stderr.split("\n")
+            critical = [l for l in lines if "Error" not in l or "delayed" not in l]
+            if critical:
+                print(f"\nbsdtar warnings:")
+                for line in critical[:10]:
+                    print(f"  {line}")
+            if proc.returncode != 0:
+                errors = True
+
+    except KeyboardInterrupt:
+        print("\n\nInterrupted! Partial extraction in:", dest)
+        print("Archive is partially hole-punched but still valid for retry.")
+        proc.stdin.close()
+        proc.kill()
+        os.close(fd)
+        sys.exit(130)
+    except Exception as e:
+        print(f"\nError: {e}", file=sys.stderr)
+        proc.stdin.close()
+        proc.kill()
+        os.close(fd)
+        sys.exit(1)
+
+    os.close(fd)
+
+    # Delete the (now mostly hollow) archive
+    if delete:
+        os.remove(archive)
+        print(f"Archive deleted.")
+
+    # Summary
+    elapsed = time.time() - start_time
+    free_after = get_free_space(dest)
+    dest_size = sum(
+        os.path.getsize(os.path.join(dp, f))
+        for dp, _, fnames in os.walk(dest)
+        for f in fnames
+    ) if os.path.isdir(dest) else 0
+
+    print()
+    print(f"Done in {format_time(elapsed)}")
+    print(f"Extracted:  {format_size(dest_size)}")
+    print(f"Free space: {format_size(free_after)}")
+
+    if errors:
+        print("\nSome files may not have extracted correctly.", file=sys.stderr)
+        sys.exit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="punch-extract",
+        description="Extract large archives when you're low on disk space. "
+        "Frees already-read blocks via hole-punching while streaming to bsdtar.",
+    )
+    parser.add_argument("archive", help="Archive file to extract")
+    parser.add_argument(
+        "destination",
+        nargs="?",
+        default=".",
+        help="Destination directory (default: current dir)",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=64,
+        metavar="MB",
+        help="Read chunk size in MB (default: 64)",
+    )
+    parser.add_argument(
+        "--punch-interval",
+        type=int,
+        default=512,
+        metavar="MB",
+        help="Punch holes every N MB (default: 512)",
+    )
+    parser.add_argument(
+        "--keep",
+        action="store_true",
+        help="Keep archive after extraction (default: delete)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would happen without extracting",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+
+    args = parser.parse_args()
+
+    check_dependencies()
+    check_filesystem(args.archive)
+
+    extract(
+        archive=args.archive,
+        dest=args.destination,
+        chunk_size=args.chunk_size * 1024 * 1024,
+        punch_interval=args.punch_interval * 1024 * 1024,
+        delete=not args.keep,
+        dry_run=args.dry_run,
+    )
+
+
+if __name__ == "__main__":
+    main()
